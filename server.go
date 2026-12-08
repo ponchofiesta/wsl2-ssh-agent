@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -46,7 +48,7 @@ func (s *server) run(ctx context.Context) {
 	done := make(chan struct{}, 1)
 	requestQueue := make(chan request)
 	go func() {
-		s.server(ctx, cancel, requestQueue, done)
+		s.server(ctx, requestQueue, done)
 	}()
 
 	wg := &sync.WaitGroup{}
@@ -73,72 +75,82 @@ func (s *server) run(ctx context.Context) {
 	<-done
 }
 
-func (s *server) server(ctx context.Context, cancel func(), requestQueue chan request, done chan struct{}) {
+func (s *server) server(ctx context.Context, requestQueue chan request, done chan struct{}) {
 	defer close(done)
 
-	var pendingRequest *request
-	retryCount := 0
-
+	// invoke PowerShell.exe up front so that the first request is answered quickly;
+	// if this fails, it is retried when a request arrives
+	rep, err := newRepeater(ctx, s.powershellPath, s.pipeName)
+	if err != nil {
+		log.Printf("%s", err)
+	}
 	defer func() {
-		// abort all pending requests
-		cancel()
-		if pendingRequest != nil {
-			close(pendingRequest.resultChannel)
-		}
-		for req := range requestQueue {
-			close(req.resultChannel)
+		if rep != nil {
+			rep.terminate()
 		}
 	}()
 
-	for {
-		// invoke PowerShell.exe
-		rep, err := newRepeater(ctx, s.powershellPath, s.pipeName)
-		if err != nil {
-			return
-		}
+	// process requests sequentially; a failed request is reported to its
+	// ssh client only, and the server keeps serving the following requests
+	for req := range requestQueue {
+		rep = s.process(ctx, rep, req)
+	}
+}
 
-		// process a pending request if any
-		if pendingRequest != nil && handleRequest(rep, pendingRequest) != nil {
-			// fail
-			retryCount += 1
-			log.Printf("failed to process request (%d/3)", retryCount)
-			if retryCount == 3 {
-				log.Printf("give up")
-				rep.terminate()
+var maxAttempts = 3
+
+// process forwards req to ssh-agent.exe via rep, (re)invoking PowerShell.exe
+// as needed, and returns the PowerShell.exe to use for the next request (nil
+// if none is running). On failure, req.resultChannel is closed.
+func (s *server) process(ctx context.Context, rep *repeater, req request) *repeater {
+	for attempt := 1; ctx.Err() == nil; attempt++ {
+		if rep == nil {
+			var err error
+			rep, err = newRepeater(ctx, s.powershellPath, s.pipeName)
+			if err != nil {
+				log.Printf("%s; give up the request", err)
 				break
 			}
-		} else {
-			// process requests sequentially
-			for req := range requestQueue {
-				retryCount = 0
-				pendingRequest = &req
-				if handleRequest(rep, pendingRequest) != nil {
-					break
-				}
-			}
 		}
 
-		// stop this PowerShell.exe before invoking the next one; a deferred
-		// terminate would keep every failed one alive until the server exits
+		err := handleRequest(ctx, rep, &req)
+		if err == nil {
+			return rep
+		}
+
+		// this PowerShell.exe is dead or still blocked on the request; stop it
 		rep.terminate()
+		rep = nil
 
-		select {
-		case <-ctx.Done():
-			log.Printf("[W] terminated")
-			return
-		default:
-			log.Printf("[W] terminated; retry")
+		if ctx.Err() != nil {
+			break
 		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			// the agent may still be waiting for the user (e.g., a PIN prompt);
+			// resending the request would only show the prompt again
+			log.Printf("[W] does not respond in %v; give up the request", readTimeLimit)
+			break
+		}
+		if attempt == maxAttempts {
+			log.Printf("failed to process the request %d times; give up the request", maxAttempts)
+			break
+		}
+		log.Printf("[W] terminated; retry (%d/%d)", attempt+1, maxAttempts)
 	}
+
+	close(req.resultChannel)
+	return rep
 }
 
 type deadliner interface {
 	SetReadDeadline(time.Time) error
 }
 
-var readTimeLimit = 10 * time.Second
+// how long to wait for a response of ssh-agent.exe; it may be waiting for
+// the user to enter a PIN or to confirm the use of a key
+var readTimeLimit = 5 * time.Minute
 
-func handleRequest(rep *repeater, req *request) error {
+func handleRequest(ctx context.Context, rep *repeater, req *request) error {
 	_, err := rep.in.Write(req.data)
 	if err != nil {
 		log.Printf("failed to write to [W]: %s", err)
@@ -151,6 +163,17 @@ func handleRequest(rep *repeater, req *request) error {
 		if err != nil {
 			log.Printf("failed to set timeout: %s", err)
 		}
+
+		// stop waiting on shutdown
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-ctx.Done():
+				out.SetReadDeadline(time.Now()) //nolint:errcheck
+			case <-stop:
+			}
+		}()
 	}
 
 	resp, err := readMessage(rep.out)

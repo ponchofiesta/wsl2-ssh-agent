@@ -192,6 +192,8 @@ func TestServerFail(t *testing.T) {
 	if err != io.EOF {
 		t.Errorf("it should fail with EOF: %v", err)
 	}
+
+	checkServerAnswers(t, path)
 }
 
 func TestServerStuck(t *testing.T) {
@@ -219,9 +221,11 @@ func TestServerStuck(t *testing.T) {
 	if err != io.EOF {
 		t.Errorf("it should fail with EOF: %v", err)
 	}
+
+	checkServerAnswers(t, path)
 }
 
-func TestServerRetryTerminatesStuckPowerShell(t *testing.T) {
+func TestServerStuckDoesNotResend(t *testing.T) {
 	path := setupDummyServer(t)
 
 	sock, err := net.Dial("unix", path)
@@ -236,19 +240,20 @@ func TestServerRetryTerminatesStuckPowerShell(t *testing.T) {
 		readTimeLimit = readTimeLimitBackup
 	}()
 
-	// the first PowerShell.exe gets stuck; the retry answers
+	// the first PowerShell.exe gets stuck (e.g., ssh-agent.exe waits for a PIN);
+	// a resent request would be answered, but it must not be resent
 	_, err = sock.Write([]byte("\x00\x00\x00\x0astuck-once"))
 	if err != nil {
 		t.Errorf("failed to communicate: %v", err)
 	}
 
-	buf := make([]byte, 4+10)
-	n, err := io.ReadFull(sock, buf)
-	if err != nil || n != 4+10 || string(buf) != "\x00\x00\x00\x0aSTUCK-ONCE" {
-		t.Fatalf("failed to communicate: %v", err)
+	buf := make([]byte, 1)
+	_, err = io.ReadFull(sock, buf)
+	if err != io.EOF {
+		t.Errorf("it should fail with EOF: %v", err)
 	}
 
-	// the stuck one must have been terminated before the retry
+	// the stuck one must have been terminated
 	pidStr, err := os.ReadFile(filepath.Join(filepath.Dir(path), "stuck-pid"))
 	if err != nil {
 		t.Fatal("no stuck-pid file")
@@ -261,5 +266,29 @@ func TestServerRetryTerminatesStuckPowerShell(t *testing.T) {
 	err = syscall.Kill(pid, 0)
 	if err != syscall.ESRCH {
 		t.Errorf("PowerShell.exe of the failed attempt (pid %d) is still running: %v", pid, err)
+	}
+
+	checkServerAnswers(t, path)
+}
+
+// a new ssh client still gets its request answered
+func checkServerAnswers(t *testing.T, path string) {
+	t.Helper()
+
+	sock, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("the server is gone: %v", err)
+	}
+	defer sock.Close()
+
+	_, err = sock.Write([]byte("\x00\x00\x00\x05hello"))
+	if err != nil {
+		t.Fatalf("failed to communicate: %v", err)
+	}
+
+	buf := make([]byte, 4+5)
+	_, err = io.ReadFull(sock, buf)
+	if err != nil || string(buf) != "\x00\x00\x00\x05HELLO" {
+		t.Fatalf("the server does not answer: %q, %v", buf, err)
 	}
 }

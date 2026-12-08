@@ -65,6 +65,7 @@ func newConfig() *config {
 	flag.StringVar(&c.format, "format", "auto", "an output format: auto, bash, zsh, csh, tcsh, or fish")
 	flag.BoolVar(&c.stop, "stop", false, "stop the daemon and exit")
 	flag.BoolVar(&c.version, "version", false, "print version and exit")
+	flag.DurationVar(&readTimeLimit, "timeout", readTimeLimit, "how long to wait for ssh-agent.exe to respond (e.g., while it asks for a PIN)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: wsl2-ssh-agent\n")

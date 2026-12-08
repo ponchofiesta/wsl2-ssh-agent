@@ -107,7 +107,7 @@ func newRepeater(ctx context.Context, powershell string, pipename string) (*repe
 func terminate(cmd *exec.Cmd) {
 	err := cmd.Process.Kill()
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("failed to kill [W]: %s", err)
 	}
 	cmd.Wait() //nolint:errcheck
 }
